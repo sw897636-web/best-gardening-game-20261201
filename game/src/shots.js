@@ -32,7 +32,8 @@ export function setupShot(name, seed) {
     plant(state, 2, 'moonmelon', 2); // leafy
     plant(state, 3, 'glimmeroot', 1); // sprout
     plant(state, 4, 'sunpear', 0); // just planted
-    // Bed 5 stays empty.
+    plant(state, 5, 'glimmeroot', 1); // sprout (bed 5 planted: the can
+    // held out over an empty bed hid the 'D' of EMPTY BED on the cover)
     state.tool = 'can';
     state.selectedBed = 1;
     state.wateringFx = 20;
@@ -84,6 +85,24 @@ export function setupShot(name, seed) {
     state.earned = 402;
     state.coins = 442;
     state.message = 'Autumn begins — Moonmelon pays double now. The feast is near!';
+  } else if (name === 'ending') {
+    // Day 18, won: the settlement vs the 600-coin goal, game-over overlay
+    // over a garden full of ripe crops.
+    state.day = 18;
+    plant(state, 0, 'emberberry', 3); // ripe, favourite season
+    plant(state, 1, 'sunpear', 2); // ripe
+    plant(state, 2, 'moonmelon', 4); // ripe, favourite season
+    plant(state, 3, 'glimmeroot', 4); // leafy
+    plant(state, 4, 'emberberry', 3); // ripe
+    plant(state, 5, 'sunpear', 1); // sprout
+    state.tool = 'can';
+    state.selectedBed = 0;
+    state.harvested = { sunpear: 12, emberberry: 9, moonmelon: 6, glimmeroot: 3 };
+    state.earned = 640;
+    state.coins = 612;
+    state.over = true;
+    state.won = true;
+    state.message = 'Harvest festival! 612 coins — the Hollow feasts tonight.';
   } else {
     // Unknown shot: plain day-1 garden.
     state.tool = 'can';

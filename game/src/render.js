@@ -12,7 +12,26 @@ import { cropById, growthStage, harvestValue, isRipe, STAGE_NAMES } from './crop
 import { dayInSeason, isLastDay, seasonIndexOf, seasonOf, weatherOf } from './seasons.js';
 import { bedRect, buyBtnRect, seedRowRect, UI } from './input.js';
 import { totalHarvested } from './state.js';
-import { blitPixel, box, checker, drawRain3, drawRain7, drawSpeaker, drawSun3, drawSun7, droplet, flower, fruit, leaf, LOW_H, LOW_W, pixelContext, px, speckle, text3, text3Width, text5, text5Width, wrapText } from './pixel.js';
+import { blitPixel, box, checker, drawRain7, drawSpeaker, drawSun7, droplet, flower, fruit, leaf, LOW_H, LOW_W, pixelContext, px, rainStreaks, speckle, text3, text3Width, text5, text5Width, wrapText } from './pixel.js';
+
+// Animation clock: live frames advance with performance.now(); shot mode
+// freezes it so screenshots reproduce exactly. main.js is untouched — the
+// render layer owns its own clock.
+const SHOT_MODE = new URLSearchParams(window.location.search).has('shot');
+function animT() {
+  return SHOT_MODE ? 30 : performance.now() / 16.7;
+}
+
+// Smoothed sky colour: lerps toward the season sky over ~0.4s so season
+// changes sweep instead of snapping. Initialised to the target on the first
+// frame, so shot mode is exactly deterministic.
+let skyCur = null;
+function hexRgb(hex) {
+  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+}
+function rgbHex(c) {
+  return '#' + c.map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
 
 // Low-resolution coordinate: every 1280x800 layout value divided by 4.
 const Q = (v) => Math.round(v / 4);
@@ -25,14 +44,9 @@ function drawWeather(g, kind, x, y) {
   else drawSun7(g, x, y, '#F2C230');
 }
 
-function drawWeather3(g, kind, x, y, dim) {
-  if (kind === 'rain') drawRain3(g, x, y, dim ? '#8FA9C0' : '#4E7DA6');
-  else drawSun3(g, x, y, dim ? '#D8C98A' : '#E8A13A');
-}
-
 // ---- crops: one chunky silhouette per stage, distinct at thumbnail scale ----
 
-function drawCrop(g, crop, stage, cx, baseY, wilted) {
+function drawCrop(g, crop, stage, cx, baseY, wilted, sway, lift) {
   const leafColor = wilted ? '#3E5A2E' : crop.leaf;
   const droop = wilted ? 2 : 0;
   if (stage === 0) {
@@ -42,30 +56,34 @@ function drawCrop(g, crop, stage, cx, baseY, wilted) {
     px(g, cx + 1, baseY - 4, 1, 2, leafColor);
     return;
   }
+  // Everything above the soil sways +-1px and rides `lift` px higher while
+  // the bed is being watered (an eased growth pop, not a snap).
+  const ux = cx + sway;
+  const uy = baseY - lift;
   // Stem.
-  const stemTop = baseY - (stage === 1 ? 8 : 20);
-  px(g, cx, stemTop, 1, baseY - stemTop, leafColor);
+  const stemTop = uy - (stage === 1 ? 8 : 20);
+  px(g, ux, stemTop, 1, uy - stemTop, leafColor);
   if (stage === 1) {
-    leaf(g, cx - 7, baseY - 10, 7, leafColor);
-    leaf(g, cx + 1, baseY - 9, 7, leafColor);
+    leaf(g, ux - 7, uy - 10, 7, leafColor);
+    leaf(g, ux + 1, uy - 9, 7, leafColor);
     return;
   }
   // Leafy base for stages 2-4.
-  leaf(g, cx - 13, baseY - 14 + droop, 11, leafColor);
-  leaf(g, cx + 2, baseY - 14 + droop, 11, leafColor);
-  leaf(g, cx - 8, baseY - 20 + droop, 9, leafColor);
-  leaf(g, cx, baseY - 21 + droop, 8, leafColor);
+  leaf(g, ux - 13, uy - 14 + droop, 11, leafColor);
+  leaf(g, ux + 2, uy - 14 + droop, 11, leafColor);
+  leaf(g, ux - 8, uy - 20 + droop, 9, leafColor);
+  leaf(g, ux, uy - 21 + droop, 8, leafColor);
   if (stage === 2) return;
   // Blooms for stage 3.
-  flower(g, cx - 10, baseY - 18, crop.color);
-  flower(g, cx + 6, baseY - 19, crop.color);
-  flower(g, cx - 2, baseY - 25, crop.color);
+  flower(g, ux - 10, uy - 18, crop.color);
+  flower(g, ux + 6, uy - 19, crop.color);
+  flower(g, ux - 2, uy - 25, crop.color);
   if (stage === 3) return;
   // Fruit for stage 4 (ripe).
-  fruit(g, cx - 14, baseY - 12, crop.color);
-  fruit(g, cx + 9, baseY - 13, crop.color);
-  fruit(g, cx - 4, baseY - 23, crop.color);
-  fruit(g, cx + 3, baseY - 7, crop.color);
+  fruit(g, ux - 14, uy - 12, crop.color);
+  fruit(g, ux + 9, uy - 13, crop.color);
+  fruit(g, ux - 4, uy - 23, crop.color);
+  fruit(g, ux + 3, uy - 7, crop.color);
 }
 
 function dashedGold(g, x, y, w, h) {
@@ -96,7 +114,9 @@ function drawBed(g, state, i) {
   if (!bed.crop) {
     text5(g, 'EMPTY BED', cx, r.y + 8, 'rgba(255,248,231,0.75)', { align: 'center', adv: 4 });
     text3(g, 'PICK A SEED', cx, baseY + 2, 'rgba(255,248,231,0.6)', { align: 'center' });
-    text3(g, 'CLICK TO PLANT', cx, baseY + 8, 'rgba(255,248,231,0.6)', { align: 'center' });
+    // 'CLICK TO PLANT' is 14 chars: adv 3 keeps it inside the 55px bed
+    // (14*3 = 42px); the default adv 4 runs 1px past the right border.
+    text3(g, 'CLICK TO PLANT', cx, baseY + 8, 'rgba(255,248,231,0.6)', { align: 'center', adv: 3 });
     return;
   }
   const crop = cropById(bed.crop);
@@ -104,11 +124,15 @@ function drawBed(g, state, i) {
   const wilted = !bed.wateredToday && weatherOf(state.weather, state.day) !== 'rain' && stage > 0;
   const ripe = isRipe(crop, bed.wateredDays);
   if (ripe) dashedGold(g, r.x, r.y, r.w, r.h);
-  drawCrop(g, crop, stage, cx, baseY, wilted);
-  // Labels: name on top, stage at the bottom, big enough to survive a 4x downscale.
-  text5(g, crop.name, cx, r.y + 3, '#FFF8E7', { align: 'center', adv: 5 });
+  // Gentle sway + an eased lift while the bed is being watered.
+  const sway = Math.round(Math.sin(animT() * 0.06 + cx * 0.13));
+  const lift = state.wateringFx > 0 ? Math.round(2 * (state.wateringFx / 45)) : 0;
+  drawCrop(g, crop, stage, cx, baseY, wilted, sway, lift);
+  // Labels sit 2px clear of the bed borders and of the ripe gold dashes
+  // (top dashes at y+2, bottom dashes at y+h-3).
+  text5(g, crop.name, cx, r.y + 5, '#FFF8E7', { align: 'center', adv: 5 });
   const stageLabel = ripe ? 'RIPE!' : STAGE_NAMES[stage];
-  text3(g, stageLabel, cx, r.y + r.h - 7, ripe ? PALETTE.gold : '#FFE9B8', { align: 'center' });
+  text3(g, stageLabel, cx, r.y + r.h - 10, ripe ? PALETTE.gold : '#FFE9B8', { align: 'center' });
   if (bed.wateredToday) droplet(g, r.x + r.w - 7, r.y + r.h - 13, '#7FB8E8');
 }
 
@@ -152,19 +176,23 @@ function drawGardener(g, state) {
   // Handle.
   px(g, canX + 7, canY - 4, 2, 8, PALETTE.copperDark);
   px(g, canX + 7, canY - 4, 3, 2, PALETTE.copperDark);
-  // Droplets arcing out of the spout while watering.
+  // Droplets arc out of the spout while watering: each drop eases along a
+  // little parabola (fast across, accelerating down), frozen mid-flight in
+  // shot mode because wateringFx is frozen there.
   if (watering) {
     const t = (45 - state.wateringFx) / 45;
     for (let i = 0; i < 7; i++) {
-      const dx = Math.round(canX - 16 - i * 3 - t * 8);
-      const dy = Math.round(canY + 4 + i * 2 + t * 10 + Math.sin(i * 2.1));
+      const p = Math.max(0, Math.min(1, t * 1.5 - i * 0.08));
+      const dx = Math.round(canX - 16 - i * 3 - p * 8);
+      const dy = Math.round(canY + 4 + p * p * 12 + Math.sin(i * 2.1) * (1 - p));
       px(g, dx, dy, 1, 2, '#7FB8E8');
     }
   }
-  // Tool labels, two short lines under the gardener's feet.
+  // Tool labels, two short lines under the gardener's feet, both fully
+  // inside the path (it ends at feetY+15) so neither line is clipped.
   const toolName = state.tool === 'can' ? 'CAN' : cropById(state.tool).name;
-  text3(g, 'HOLDING', gx, feetY + 5, PALETTE.ink, { align: 'center' });
-  text3(g, toolName, gx, feetY + 11, PALETTE.ink, { align: 'center', adv: 3 });
+  text3(g, 'HOLDING', gx, feetY + 3, PALETTE.ink, { align: 'center' });
+  text3(g, toolName, gx, feetY + 9, PALETTE.ink, { align: 'center', adv: 3 });
 }
 
 // ---- right panel: seeds, harvest, calendar ----
@@ -184,10 +212,11 @@ function drawSeedRow(g, state, i) {
   const favNow = crop.fav === seasonOf(state.day).name;
   text3(g, crop.days + 'D SELLS ' + crop.sell, r.x + 9, r.y + 7, PALETTE.inkSoft);
   text5(g, '★', r.x + 9 + text3Width(crop.days + 'D SELLS ' + crop.sell) + 2, r.y + 6, favNow ? PALETTE.gold : '#C9A86A', { adv: 5 });
-  // Buy button (visual is 2px wider each side than the hit rect, so BUY 8 fits).
+  // Buy button (drawn 3px wider each side than the hit rect, so 'BUY 20'
+  // with its space fits: 6 chars at adv 3 = 18px inside a 20px button).
   const b = qRect(buyBtnRect(i));
-  px(g, b.x - 2, b.y, b.w + 4, b.h, PALETTE.copper);
-  text3(g, 'BUY' + crop.cost, b.x + Math.floor(b.w / 2), b.y + 1, '#FFFFFF', { align: 'center', adv: 3 });
+  px(g, b.x - 3, b.y, b.w + 6, b.h, PALETTE.copper);
+  text3(g, 'BUY ' + crop.cost, b.x + Math.floor(b.w / 2), b.y + 1, '#FFFFFF', { align: 'center', adv: 3 });
 }
 
 function drawPanel(g, state) {
@@ -213,7 +242,10 @@ function drawPanel(g, state) {
     text3(g, crop.name, p.x + 9, y, PALETTE.ink);
     text3(g, 'X ' + (state.harvested[crop.id] || 0), p.x + p.w - 4, y, PALETTE.ink, { align: 'right' });
   });
-  // Calendar.
+  // Calendar. Cells are 11x9 at a 12px pitch so two-digit days fit in the
+  // 5x7 font; the current day is bold with a copper border. Per-cell weather
+  // icons are dropped — the 3x5 digit + icon collided in an 8px cell, and
+  // today's weather already shows in the top bar.
   const cy = p.y + 133;
   text5(g, 'SEASON CALENDAR', p.x + 4, cy, PALETTE.hud, { adv: 5 });
   SEASONS.forEach((season, si) => {
@@ -221,16 +253,15 @@ function drawPanel(g, state) {
     text3(g, season.name.slice(0, 3).toUpperCase(), p.x + 2, rowY + 2, season.color);
     for (let d = 0; d < DAYS_PER_SEASON; d++) {
       const day = si * DAYS_PER_SEASON + d + 1;
-      const cx = p.x + 16 + d * 9;
+      const cx = p.x + 16 + d * 12;
       const isToday = day === state.day;
       const isPast = day < state.day;
-      px(g, cx, rowY, 8, 8, isToday ? '#FBEECB' : '#FFFFFF');
-      px(g, cx, rowY, 8, 1, isToday ? PALETTE.copper : '#E5D3AC');
-      px(g, cx, rowY + 7, 8, 1, isToday ? PALETTE.copper : '#E5D3AC');
-      px(g, cx, rowY, 1, 8, isToday ? PALETTE.copper : '#E5D3AC');
-      px(g, cx + 7, rowY, 1, 8, isToday ? PALETTE.copper : '#E5D3AC');
-      text3(g, String(day), cx + 4, rowY + 1, isPast ? '#A89880' : PALETTE.ink, { align: 'center', adv: 3 });
-      drawWeather3(g, weatherOf(state.weather, day), cx + 3, rowY + 5, isPast);
+      px(g, cx, rowY, 11, 9, isToday ? '#FBEECB' : '#FFFFFF');
+      px(g, cx, rowY, 11, 1, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx, rowY + 8, 11, 1, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx, rowY, 1, 9, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx + 10, rowY, 1, 9, isToday ? PALETTE.copper : '#E5D3AC');
+      text5(g, String(day), cx + 5, rowY + 1, isPast ? '#A89880' : PALETTE.ink, { align: 'center', bold: isToday });
     }
   });
 }
@@ -304,9 +335,9 @@ function drawTitle(g, state) {
   const dy = y0 + 106;
   px(g, cx - 60, dy + 1, 120, 6, PALETTE.soil);
   px(g, cx - 60, dy + 3, 120, 1, 'rgba(0,0,0,0.18)');
-  drawCrop(g, CROPS[0], 4, cx - 40, dy, false);
-  drawCrop(g, CROPS[1], 3, cx, dy, false);
-  drawCrop(g, CROPS[2], 4, cx + 40, dy, false);
+  drawCrop(g, CROPS[0], 4, cx - 40, dy, false, 0, 0);
+  drawCrop(g, CROPS[1], 3, cx, dy, false, 0, 0);
+  drawCrop(g, CROPS[2], 4, cx + 40, dy, false, 0, 0);
   const btn = qRect(UI.startBtn);
   px(g, btn.x, btn.y, btn.w, btn.h, PALETTE.copper);
   text3(g, 'START GARDENING', btn.x + Math.floor(btn.w / 2), btn.y + 5, '#FFFFFF', { align: 'center' });
@@ -329,9 +360,9 @@ function drawGameOver(g, state) {
   const dy = y0 + 92;
   px(g, cx - 60, dy + 1, 120, 6, PALETTE.soil);
   px(g, cx - 60, dy + 3, 120, 1, 'rgba(0,0,0,0.18)');
-  drawCrop(g, CROPS[0], 4, cx - 40, dy, false);
-  drawCrop(g, CROPS[1], 3, cx, dy, false);
-  drawCrop(g, CROPS[2], 4, cx + 40, dy, false);
+  drawCrop(g, CROPS[0], 4, cx - 40, dy, false, 0, 0);
+  drawCrop(g, CROPS[1], 3, cx, dy, false, 0, 0);
+  drawCrop(g, CROPS[2], 4, cx + 40, dy, false, 0, 0);
   const btn = qRect(UI.againBtn);
   px(g, btn.x, btn.y, btn.w, btn.h, PALETTE.copper);
   text3(g, 'PLAY AGAIN (R)', btn.x + Math.floor(btn.w / 2), btn.y + 5, '#FFFFFF', { align: 'center' });
@@ -339,8 +370,14 @@ function drawGameOver(g, state) {
 
 export function render(ctx, state) {
   const g = pixelContext();
-  // Backdrop: flat sky per season.
-  px(g, 0, 0, LOW_W, LOW_H, seasonOf(state.day).sky);
+  // Backdrop: sky lerps toward the season sky instead of snapping.
+  const skyTarget = seasonOf(state.day).sky;
+  if (!skyCur) skyCur = hexRgb(skyTarget);
+  else {
+    const t = hexRgb(skyTarget);
+    skyCur = skyCur.map((v, i) => v + (t[i] - v) / 8);
+  }
+  px(g, 0, 0, LOW_W, LOW_H, rgbHex(skyCur));
   // Grass with a deterministic speckle.
   speckle(g, 0, Q(TOPBAR.h), LOW_W, LOW_H - Q(TOPBAR.h), PALETTE.grass, PALETTE.grassDark);
   // Pixel grass tufts along the bottom.
@@ -356,6 +393,11 @@ export function render(ctx, state) {
   px(g, gz.x - 2, gz.y, gz.w + 4, gz.h, PALETTE.path);
   for (let i = 0; i < 6; i++) drawBed(g, state, i);
   drawGardener(g, state);
+  // Rain falls over the garden (not the panel) on rainy days — proof that
+  // rain waters every bed for free. Frozen mid-fall in shot mode.
+  if (weatherOf(state.weather, state.day) === 'rain') {
+    rainStreaks(g, animT(), 0, Q(TOPBAR.h), Q(PANEL.x), Q(BOTTOMBAR.y) - Q(TOPBAR.h));
+  }
   drawPanel(g, state);
   drawTopBar(g, state);
   drawBottomBar(g, state);

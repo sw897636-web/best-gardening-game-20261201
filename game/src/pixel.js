@@ -32,9 +32,15 @@ export function blitPixel(outCtx) {
   outCtx.drawImage(pixelLayer(), 0, 0, OUT_W, OUT_H);
 }
 
-// One filled pixel block.
+// One filled pixel block. fillStyle assignments are cached on the context:
+// px() is called thousands of times per frame and most calls repeat the
+// previous colour, so skipping redundant state changes is a large share of
+// the frame cost. Pattern fills (checker/speckle) reset the cache.
 export function px(g, x, y, w, h, color) {
-  g.fillStyle = color;
+  if (g._pxFill !== color) {
+    g.fillStyle = color;
+    g._pxFill = color;
+  }
   g.fillRect(Math.round(x), Math.round(y), Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
 }
 
@@ -63,6 +69,7 @@ export function checker(g, x, y, w, h, c1, c2) {
     patternCache.set(key, pat);
   }
   g.fillStyle = pat;
+  g._pxFill = pat;
   g.fillRect(Math.round(x), Math.round(y), w, h);
 }
 
@@ -88,7 +95,42 @@ export function speckle(g, x, y, w, h, c1, c2) {
     patternCache.set(key, pat);
   }
   g.fillStyle = pat;
+  g._pxFill = pat;
   g.fillRect(Math.round(x), Math.round(y), w, h);
+}
+
+// ---- glyph cache: text used to cost one fillRect per ink pixel (~3,000
+// calls a frame). Each glyph is now pre-rendered once per (font, char,
+// colour, scale) and blitted with one drawImage per character. ----
+const glyphCache = new Map();
+function cachedGlyph(rows, scale, color) {
+  const key = rows.join('/') + '|' + scale + '|' + color;
+  let c = glyphCache.get(key);
+  if (c) return c;
+  c = document.createElement('canvas');
+  c.width = rows[0].length * scale;
+  c.height = rows.length * scale;
+  const p = c.getContext('2d');
+  p.fillStyle = color;
+  for (let j = 0; j < rows.length; j++) {
+    for (let i = 0; i < rows[j].length; i++) {
+      if (rows[j][i] === '1') p.fillRect(i * scale, j * scale, scale, scale);
+    }
+  }
+  glyphCache.set(key, c);
+  return c;
+}
+
+// Falling rain streaks over a rectangle. t is a frame counter; pass a frozen
+// value in shot mode so screenshots stay deterministic.
+export function rainStreaks(g, t, x0, y0, w, h) {
+  const step = Math.floor(t * 2);
+  for (let i = 0; i < 20; i++) {
+    const x = x0 + ((i * 53 + 11) % w);
+    const y = y0 + ((i * 29 + step) % h);
+    px(g, x, y, 1, 4, 'rgba(127,184,232,0.55)');
+    px(g, x, y + 5, 1, 2, 'rgba(127,184,232,0.30)');
+  }
 }
 
 // ---- 5x7 bitmap font. Each glyph is 7 rows of 5 bits, '1' = ink. ----
@@ -216,15 +258,6 @@ export function normalizeText(str) {
   return out;
 }
 
-function drawGlyph(g, rows, x, y, scale, color) {
-  for (let j = 0; j < rows.length; j++) {
-    const row = rows[j];
-    for (let i = 0; i < row.length; i++) {
-      if (row[i] === '1') px(g, x + i * scale, y + j * scale, scale, scale, color);
-    }
-  }
-}
-
 export function text5Width(str, scale = 1, adv = null) {
   const a = adv ?? 6 * scale;
   const s = normalizeText(str);
@@ -234,16 +267,20 @@ export function text5Width(str, scale = 1, adv = null) {
 
 // Draw 5x7 text. x is the left edge, or the centre/right anchor when
 // opts.align is 'center'/'right'. opts.adv tightens the letter spacing.
+// opts.bold draws each glyph twice, 1px apart, for emphasis.
 export function text5(g, str, x, y, color, opts = {}) {
   const scale = opts.scale || 1;
   const adv = opts.adv ?? 6 * scale;
+  const bold = !!opts.bold;
   const s = normalizeText(str);
   let x0 = Math.round(x);
-  const w = text5Width(s, scale, adv);
+  const w = text5Width(s, scale, adv) + (bold ? 1 : 0);
   if (opts.align === 'center') x0 = Math.round(x - w / 2);
   else if (opts.align === 'right') x0 = Math.round(x - w);
   for (let k = 0; k < s.length; k++) {
-    drawGlyph(g, FONT5[s[k]] || FONT5[' '], x0 + k * adv, Math.round(y), scale, color);
+    const glyph = cachedGlyph(FONT5[s[k]] || FONT5[' '], scale, color);
+    g.drawImage(glyph, x0 + k * adv, Math.round(y));
+    if (bold) g.drawImage(glyph, x0 + k * adv + 1, Math.round(y));
   }
   return w;
 }
@@ -263,7 +300,7 @@ export function text3(g, str, x, y, color, opts = {}) {
   if (opts.align === 'center') x0 = Math.round(x - w / 2);
   else if (opts.align === 'right') x0 = Math.round(x - w);
   for (let k = 0; k < s.length; k++) {
-    drawGlyph(g, FONT3[s[k]] || FONT3[' '], x0 + k * adv, Math.round(y), 1, color);
+    g.drawImage(cachedGlyph(FONT3[s[k]] || FONT3[' '], 1, color), x0 + k * adv, Math.round(y));
   }
   return w;
 }
