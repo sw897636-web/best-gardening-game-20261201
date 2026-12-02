@@ -1,500 +1,365 @@
-// Copperpot Hollow — all canvas drawing.
+// Copperpot Hollow — all canvas drawing, pixel-art edition.
 // One job: turn state into pixels. Nothing here mutates state except the
 // floating-text ages, which the main loop ticks.
+//
+// The game draws at 320x200 on a low-resolution layer (see pixel.js) and the
+// layer upscales 4x with smoothing off, so every pixel drawn is a chunky 4x4
+// block on screen. All layout rectangles come from config.js / input.js
+// through Q(), so hit-testing and drawing can never drift apart.
 
 import { BOTTOMBAR, CANVAS_H, CANVAS_W, CROPS, DAYS_PER_SEASON, GARDENER_ZONE, GARDEN, GOAL_COINS, PALETTE, PANEL, SEASONS, TOPBAR, TOTAL_DAYS } from './config.js';
 import { cropById, growthStage, harvestValue, isRipe, STAGE_NAMES } from './crops.js';
 import { dayInSeason, isLastDay, seasonIndexOf, seasonOf, weatherOf } from './seasons.js';
 import { bedRect, buyBtnRect, seedRowRect, UI } from './input.js';
 import { totalHarvested } from './state.js';
+import { blitPixel, box, checker, drawRain3, drawRain7, drawSpeaker, drawSun3, drawSun7, droplet, flower, fruit, leaf, LOW_H, LOW_W, pixelContext, px, speckle, text3, text3Width, text5, text5Width, wrapText } from './pixel.js';
 
-function rr(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+// Low-resolution coordinate: every 1280x800 layout value divided by 4.
+const Q = (v) => Math.round(v / 4);
+const qRect = (r) => ({ x: Q(r.x), y: Q(r.y), w: Q(r.w), h: Q(r.h) });
+
+// ---- weather icons ----
+
+function drawWeather(g, kind, x, y) {
+  if (kind === 'rain') drawRain7(g, x, y, '#7A9BB5', '#4E7DA6');
+  else drawSun7(g, x, y, '#F2C230');
 }
 
-function text(ctx, s, x, y, size, color, weight = 'bold', align = 'left') {
-  ctx.fillStyle = color;
-  ctx.font = `${weight} ${size}px system-ui, -apple-system, sans-serif`;
-  ctx.textAlign = align;
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillText(s, x, y);
+function drawWeather3(g, kind, x, y, dim) {
+  if (kind === 'rain') drawRain3(g, x, y, dim ? '#8FA9C0' : '#4E7DA6');
+  else drawSun3(g, x, y, dim ? '#D8C98A' : '#E8A13A');
 }
 
-function drawSun(ctx, x, y, r) {
-  ctx.fillStyle = '#F2C230';
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#F2C230';
-  ctx.lineWidth = 2.5;
-  for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2;
-    ctx.beginPath();
-    ctx.moveTo(x + Math.cos(a) * (r + 2), y + Math.sin(a) * (r + 2));
-    ctx.lineTo(x + Math.cos(a) * (r + 7), y + Math.sin(a) * (r + 7));
-    ctx.stroke();
-  }
-}
+// ---- crops: one chunky silhouette per stage, distinct at thumbnail scale ----
 
-function drawRain(ctx, x, y) {
-  ctx.fillStyle = '#7A9BB5';
-  ctx.beginPath();
-  ctx.ellipse(x, y, 11, 8, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#4E7DA6';
-  ctx.lineWidth = 2.5;
-  for (let i = -1; i <= 1; i++) {
-    ctx.beginPath();
-    ctx.moveTo(x + i * 7, y + 10);
-    ctx.lineTo(x + i * 7 - 2, y + 17);
-    ctx.stroke();
-  }
-}
-
-function drawWeather(ctx, kind, x, y) {
-  if (kind === 'rain') drawRain(ctx, x, y);
-  else drawSun(ctx, x, y, 8);
-}
-
-// ---- crops: one silhouette per stage, distinct at thumbnail scale ----
-
-function drawCrop(ctx, crop, stage, cx, baseY, wilted) {
-  const leaf = wilted ? '#3E5A2E' : crop.leaf;
-  const droop = wilted ? 0.72 : 1;
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = leaf;
-  ctx.fillStyle = leaf;
+function drawCrop(g, crop, stage, cx, baseY, wilted) {
+  const leafColor = wilted ? '#3E5A2E' : crop.leaf;
+  const droop = wilted ? 2 : 0;
   if (stage === 0) {
-    // Seed mound.
-    ctx.fillStyle = PALETTE.soilDark;
-    ctx.beginPath();
-    ctx.ellipse(cx, baseY, 26, 9, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(cx, baseY - 2);
-    ctx.lineTo(cx - 5, baseY - 12);
-    ctx.moveTo(cx, baseY - 2);
-    ctx.lineTo(cx + 5, baseY - 12);
-    ctx.stroke();
+    // Seed mound with two tiny sprouts.
+    px(g, cx - 5, baseY - 2, 10, 3, PALETTE.soilDark);
+    px(g, cx - 1, baseY - 5, 1, 3, leafColor);
+    px(g, cx + 1, baseY - 4, 1, 2, leafColor);
     return;
   }
   // Stem.
-  ctx.beginPath();
-  ctx.moveTo(cx, baseY);
-  ctx.lineTo(cx, baseY - 46 * droop);
-  ctx.stroke();
-  const leafAt = (dx, dy, rx, ry, rot) => {
-    ctx.save();
-    ctx.translate(cx + dx, baseY + dy);
-    ctx.rotate(rot);
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  };
+  const stemTop = baseY - (stage === 1 ? 8 : 20);
+  px(g, cx, stemTop, 1, baseY - stemTop, leafColor);
   if (stage === 1) {
-    leafAt(-14, -34 * droop, 15, 7, -0.5);
-    leafAt(14, -30 * droop, 15, 7, 0.5);
+    leaf(g, cx - 7, baseY - 10, 7, leafColor);
+    leaf(g, cx + 1, baseY - 9, 7, leafColor);
     return;
   }
-  // Leafy base for stages 2–4.
-  leafAt(-26, -18 * droop, 22, 11, -0.6);
-  leafAt(26, -18 * droop, 22, 11, 0.6);
-  leafAt(-12, -38 * droop, 20, 10, -0.25);
-  leafAt(14, -40 * droop, 20, 10, 0.25);
-  leafAt(0, -48 * droop, 18, 9, 0);
+  // Leafy base for stages 2-4.
+  leaf(g, cx - 13, baseY - 14 + droop, 11, leafColor);
+  leaf(g, cx + 2, baseY - 14 + droop, 11, leafColor);
+  leaf(g, cx - 8, baseY - 20 + droop, 9, leafColor);
+  leaf(g, cx, baseY - 21 + droop, 8, leafColor);
   if (stage === 2) return;
   // Blooms for stage 3.
-  ctx.fillStyle = crop.color;
-  for (const [dx, dy] of [[-20, -34], [18, -36], [0, -52]]) {
-    ctx.beginPath();
-    ctx.arc(cx + dx, baseY + dy * droop, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#FFF3C4';
-    ctx.beginPath();
-    ctx.arc(cx + dx, baseY + dy * droop, 3.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = crop.color;
-  }
+  flower(g, cx - 10, baseY - 18, crop.color);
+  flower(g, cx + 6, baseY - 19, crop.color);
+  flower(g, cx - 2, baseY - 25, crop.color);
   if (stage === 3) return;
   // Fruit for stage 4 (ripe).
-  ctx.fillStyle = crop.color;
-  ctx.strokeStyle = 'rgba(59,42,26,0.35)';
-  ctx.lineWidth = 1.5;
-  for (const [dx, dy, r] of [[-24, -16, 11], [22, -18, 11], [-6, -42, 12], [10, -8, 9]]) {
-    ctx.beginPath();
-    ctx.arc(cx + dx, baseY + dy, r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+  fruit(g, cx - 14, baseY - 12, crop.color);
+  fruit(g, cx + 9, baseY - 13, crop.color);
+  fruit(g, cx - 4, baseY - 23, crop.color);
+  fruit(g, cx + 3, baseY - 7, crop.color);
+}
+
+function dashedGold(g, x, y, w, h) {
+  for (let ox = x + 2; ox < x + w - 2; ox += 4) {
+    px(g, ox, y + 2, 2, 1, PALETTE.gold);
+    px(g, ox, y + h - 3, 2, 1, PALETTE.gold);
   }
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  for (const [dx, dy] of [[-27, -20], [7, -46]]) {
-    ctx.beginPath();
-    ctx.arc(cx + dx, baseY + dy, 3, 0, Math.PI * 2);
-    ctx.fill();
+  for (let oy = y + 2; oy < y + h - 2; oy += 4) {
+    px(g, x + 2, oy, 1, 2, PALETTE.gold);
+    px(g, x + w - 3, oy, 1, 2, PALETTE.gold);
   }
 }
 
-function drawBed(ctx, state, i) {
+function drawBed(g, state, i) {
   const bed = state.beds[i];
-  const r = bedRect(i);
+  const r = qRect(bedRect(i));
   const selected = state.selectedBed === i;
-  // Soil.
-  ctx.fillStyle = bed.wateredToday ? PALETTE.soilWet : PALETTE.soil;
-  rr(ctx, r.x, r.y, r.w, r.h, 18);
-  ctx.fill();
-  ctx.strokeStyle = selected ? PALETTE.copper : '#A87B4F';
-  ctx.lineWidth = selected ? 5 : 3;
-  ctx.stroke();
-  // Soil rows.
-  ctx.strokeStyle = 'rgba(0,0,0,0.18)';
-  ctx.lineWidth = 2;
+  // Soil with a border: copper when selected, fence-brown otherwise.
+  px(g, r.x, r.y, r.w, r.h, selected ? PALETTE.copper : '#A87B4F');
+  const soil = bed.wateredToday ? PALETTE.soilWet : PALETTE.soil;
+  speckle(g, r.x + 1, r.y + 1, r.w - 2, r.h - 2, soil, PALETTE.soilDark);
+  // Soil furrows.
   for (let k = 1; k <= 3; k++) {
-    ctx.beginPath();
-    ctx.moveTo(r.x + 16, r.y + (r.h / 4) * k);
-    ctx.lineTo(r.x + r.w - 16, r.y + (r.h / 4) * k);
-    ctx.stroke();
+    px(g, r.x + 4, r.y + Math.floor((r.h / 4) * k), r.w - 8, 1, 'rgba(0,0,0,0.18)');
   }
-  const cx = r.x + r.w / 2;
-  const baseY = r.y + r.h - 58;
+  const cx = r.x + Math.floor(r.w / 2);
+  const baseY = r.y + r.h - 14;
   if (!bed.crop) {
-    text(ctx, 'empty bed', cx, r.y + 46, 17, 'rgba(255,248,231,0.75)', 'bold', 'center');
-    text(ctx, 'pick a seed, click to plant', cx, baseY + 30, 14, 'rgba(255,248,231,0.6)', 'normal', 'center');
+    text5(g, 'EMPTY BED', cx, r.y + 8, 'rgba(255,248,231,0.75)', { align: 'center', adv: 4 });
+    text3(g, 'PICK A SEED', cx, baseY + 2, 'rgba(255,248,231,0.6)', { align: 'center' });
+    text3(g, 'CLICK TO PLANT', cx, baseY + 8, 'rgba(255,248,231,0.6)', { align: 'center' });
     return;
   }
   const crop = cropById(bed.crop);
   const stage = growthStage(crop, bed.wateredDays);
   const wilted = !bed.wateredToday && weatherOf(state.weather, state.day) !== 'rain' && stage > 0;
-  if (isRipe(crop, bed.wateredDays)) {
-    ctx.save();
-    ctx.strokeStyle = PALETTE.gold;
-    ctx.lineWidth = 4;
-    ctx.setLineDash([10, 6]);
-    rr(ctx, r.x + 6, r.y + 6, r.w - 12, r.h - 12, 14);
-    ctx.stroke();
-    ctx.restore();
-  }
-  drawCrop(ctx, crop, stage, cx, baseY, wilted);
-  // Labels: name + stage, big enough to survive a 4x downscale.
-  text(ctx, crop.name.toUpperCase(), cx, r.y + 30, 19, '#FFF8E7', 'bold', 'center');
-  const stageLabel = isRipe(crop, bed.wateredDays) ? 'RIPE — click to harvest!' : STAGE_NAMES[stage];
-  text(ctx, stageLabel, cx, r.y + r.h - 18, 16, isRipe(crop, bed.wateredDays) ? PALETTE.gold : '#FFE9B8', 'bold', 'center');
-  if (bed.wateredToday) {
-    ctx.fillStyle = '#7FB8E8';
-    ctx.beginPath();
-    ctx.moveTo(r.x + r.w - 26, r.y + 18);
-    ctx.quadraticCurveTo(r.x + r.w - 14, r.y + 30, r.x + r.w - 26, r.y + 40);
-    ctx.quadraticCurveTo(r.x + r.w - 38, r.y + 30, r.x + r.w - 26, r.y + 18);
-    ctx.fill();
-  }
+  const ripe = isRipe(crop, bed.wateredDays);
+  if (ripe) dashedGold(g, r.x, r.y, r.w, r.h);
+  drawCrop(g, crop, stage, cx, baseY, wilted);
+  // Labels: name on top, stage at the bottom, big enough to survive a 4x downscale.
+  text5(g, crop.name, cx, r.y + 3, '#FFF8E7', { align: 'center', adv: 5 });
+  const stageLabel = ripe ? 'RIPE!' : STAGE_NAMES[stage];
+  text3(g, stageLabel, cx, r.y + r.h - 7, ripe ? PALETTE.gold : '#FFE9B8', { align: 'center' });
+  if (bed.wateredToday) droplet(g, r.x + r.w - 7, r.y + r.h - 13, '#7FB8E8');
 }
 
 // ---- the gardener, watering can in hand ----
 
-function drawGardener(ctx, state) {
-  const z = GARDENER_ZONE;
-  const gx = z.x + z.w / 2;
-  const feetY = z.y + z.h - 60;
+function drawGardener(g, state) {
+  const z = qRect(GARDENER_ZONE);
+  const gx = z.x + Math.floor(z.w / 2);
+  const feetY = z.y + z.h - 15;
   const watering = state.wateringFx > 0;
   // Ground shadow.
-  ctx.fillStyle = 'rgba(59,42,26,0.18)';
-  ctx.beginPath();
-  ctx.ellipse(gx, feetY + 8, 62, 12, 0, 0, Math.PI * 2);
-  ctx.fill();
+  px(g, gx - 8, feetY + 2, 16, 2, 'rgba(59,42,26,0.18)');
   // Legs.
-  ctx.fillStyle = '#5A4632';
-  ctx.fillRect(gx - 22, feetY - 72, 18, 72);
-  ctx.fillRect(gx + 4, feetY - 72, 18, 72);
-  // Apron body.
-  ctx.fillStyle = '#4E7A52';
-  rr(ctx, gx - 34, feetY - 168, 68, 100, 16);
-  ctx.fill();
-  // Arms toward the can.
-  ctx.strokeStyle = '#4E7A52';
-  ctx.lineWidth = 13;
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.moveTo(gx - 24, feetY - 150);
-  ctx.lineTo(gx - 62, feetY - 118);
-  ctx.moveTo(gx + 24, feetY - 150);
-  ctx.lineTo(gx + 52, feetY - 122);
-  ctx.stroke();
-  // Head + straw hat.
-  ctx.fillStyle = '#E8B98A';
-  ctx.beginPath();
-  ctx.arc(gx, feetY - 190, 24, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#E8C96A';
-  ctx.beginPath();
-  ctx.ellipse(gx, feetY - 204, 42, 10, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(gx, feetY - 206, 22, Math.PI, 0);
-  ctx.fill();
-  // Smile.
-  ctx.strokeStyle = PALETTE.ink;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(gx, feetY - 192, 8, 0.15 * Math.PI, 0.85 * Math.PI);
-  ctx.stroke();
+  px(g, gx - 6, feetY - 18, 4, 18, '#5A4632');
+  px(g, gx + 2, feetY - 18, 4, 18, '#5A4632');
+  // Apron body with a darker hem.
+  px(g, gx - 8, feetY - 42, 16, 25, '#4E7A52');
+  px(g, gx - 8, feetY - 18, 16, 2, '#3E6242');
+  // Arms reaching for the can.
+  px(g, gx - 14, feetY - 34, 6, 2, '#4E7A52');
+  px(g, gx - 16, feetY - 32, 2, 2, '#4E7A52');
+  px(g, gx + 8, feetY - 34, 6, 2, '#4E7A52');
+  // Head, eyes, smile.
+  px(g, gx - 3, feetY - 50, 6, 6, '#E8B98A');
+  px(g, gx - 2, feetY - 48, 1, 1, PALETTE.ink);
+  px(g, gx + 1, feetY - 48, 1, 1, PALETTE.ink);
+  px(g, gx - 1, feetY - 46, 2, 1, PALETTE.ink);
+  // Straw hat: wide brim, round dome.
+  px(g, gx - 9, feetY - 52, 18, 2, '#E8C96A');
+  px(g, gx - 4, feetY - 55, 8, 3, '#E8C96A');
   // The copper watering can, held out to the left toward the beds.
-  const canX = gx - 78;
-  const canY = feetY - 128;
-  const tilt = watering ? -0.5 : -0.12;
-  ctx.save();
-  ctx.translate(canX, canY);
-  ctx.rotate(tilt);
-  ctx.fillStyle = PALETTE.copper;
-  rr(ctx, -34, -20, 62, 40, 8);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.copperDark;
-  ctx.fillRect(-34, -20, 62, 8);
-  // Spout.
-  ctx.strokeStyle = PALETTE.copperDark;
-  ctx.lineWidth = 7;
-  ctx.beginPath();
-  ctx.moveTo(-34, -4);
-  ctx.lineTo(-58, -18);
-  ctx.stroke();
+  const canX = gx - 20;
+  const canY = feetY - 32;
+  const tilt = watering ? 2 : 0;
+  px(g, canX - 7, canY - 5, 14, 10, PALETTE.copper);
+  px(g, canX - 7, canY - 5, 14, 2, PALETTE.copperDark);
+  // Spout, tipped down while watering.
+  px(g, canX - 10, canY - 1 + tilt, 3, 2, PALETTE.copperDark);
+  px(g, canX - 13, canY + 1 + tilt, 3, 2, PALETTE.copperDark);
+  px(g, canX - 15, canY + 3 + tilt, 2, 2, '#7A4A16');
   // Handle.
-  ctx.lineWidth = 5;
-  ctx.beginPath();
-  ctx.arc(28, 0, 16, -Math.PI / 2, Math.PI / 2);
-  ctx.stroke();
-  ctx.restore();
-  // Droplets while watering.
+  px(g, canX + 7, canY - 4, 2, 8, PALETTE.copperDark);
+  px(g, canX + 7, canY - 4, 3, 2, PALETTE.copperDark);
+  // Droplets arcing out of the spout while watering.
   if (watering) {
-    ctx.fillStyle = '#7FB8E8';
     const t = (45 - state.wateringFx) / 45;
     for (let i = 0; i < 7; i++) {
-      const px = canX - 58 - i * 14 - t * 30;
-      const py = canY - 14 + i * 16 + t * 40 + Math.sin(i * 2.1) * 4;
-      ctx.beginPath();
-      ctx.arc(px, py, 4, 0, Math.PI * 2);
-      ctx.fill();
+      const dx = Math.round(canX - 16 - i * 3 - t * 8);
+      const dy = Math.round(canY + 4 + i * 2 + t * 10 + Math.sin(i * 2.1));
+      px(g, dx, dy, 1, 2, '#7FB8E8');
     }
   }
-  // Tool label (short, so it fits the gardener's path).
-  const toolName = state.tool === 'can' ? 'Can' : cropById(state.tool).name;
-  text(ctx, `Holding: ${toolName}`, gx, feetY + 34, 15, PALETTE.ink, 'bold', 'center');
-  text(ctx, 'W = can · 1–4 = seeds', gx, feetY + 56, 13, PALETTE.inkSoft, 'normal', 'center');
+  // Tool labels, two short lines under the gardener's feet.
+  const toolName = state.tool === 'can' ? 'CAN' : cropById(state.tool).name;
+  text3(g, 'HOLDING', gx, feetY + 5, PALETTE.ink, { align: 'center' });
+  text3(g, toolName, gx, feetY + 11, PALETTE.ink, { align: 'center', adv: 3 });
 }
 
 // ---- right panel: seeds, harvest, calendar ----
 
-function drawSeedRow(ctx, state, i) {
+function drawSeedRow(g, state, i) {
   const crop = CROPS[i];
-  const r = seedRowRect(i);
+  const r = qRect(seedRowRect(i));
   const selected = state.tool === crop.id;
-  ctx.fillStyle = selected ? '#FBEECB' : '#FFFFFF';
-  rr(ctx, r.x, r.y, r.w, r.h, 10);
-  ctx.fill();
-  ctx.strokeStyle = selected ? PALETTE.copper : '#E5D3AC';
-  ctx.lineWidth = selected ? 3 : 1.5;
-  ctx.stroke();
+  box(g, r.x, r.y, r.w, r.h, selected ? '#FBEECB' : '#FFFFFF', selected ? PALETTE.copper : '#E5D3AC');
   // Crop dot.
-  ctx.fillStyle = crop.color;
-  ctx.beginPath();
-  ctx.arc(r.x + 22, r.y + r.h / 2, 13, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.arc(r.x + 22, r.y + r.h / 2, 5, 0, Math.PI * 2);
-  ctx.fill();
-  text(ctx, crop.name, r.x + 44, r.y + 22, 17, PALETTE.ink);
-  const fav = crop.fav === seasonOf(state.day).name ? ' ★ pays double now' : ` ★ loves ${crop.fav}`;
-  text(ctx, `${crop.days}d · sells ${crop.sell}${fav}`, r.x + 44, r.y + 42, 12.5, PALETTE.inkSoft, 'normal');
-  text(ctx, `×${state.seeds[crop.id] || 0}`, r.x + r.w - 78, r.y + 31, 18, PALETTE.ink, 'bold', 'right');
-  // Buy button.
-  const b = buyBtnRect(i);
-  ctx.fillStyle = PALETTE.copper;
-  rr(ctx, b.x, b.y, b.w, b.h, 8);
-  ctx.fill();
-  text(ctx, `BUY ${crop.cost}`, b.x + b.w / 2, b.y + b.h / 2 + 5, 12, '#FFFFFF', 'bold', 'center');
+  px(g, r.x + 2, r.y + 2, 5, 5, crop.color);
+  px(g, r.x + 4, r.y + 4, 1, 1, '#FFFFFF');
+  // Line 1: name and seed count.
+  text3(g, crop.name, r.x + 9, r.y + 1, PALETTE.ink);
+  text3(g, 'X' + (state.seeds[crop.id] || 0), r.x + r.w - 22, r.y + 1, PALETTE.ink, { align: 'right' });
+  // Line 2: grow time, sell price, favourite-season star (gold right now).
+  const favNow = crop.fav === seasonOf(state.day).name;
+  text3(g, crop.days + 'D SELLS ' + crop.sell, r.x + 9, r.y + 7, PALETTE.inkSoft);
+  text5(g, '★', r.x + 9 + text3Width(crop.days + 'D SELLS ' + crop.sell) + 2, r.y + 6, favNow ? PALETTE.gold : '#C9A86A', { adv: 5 });
+  // Buy button (visual is 2px wider each side than the hit rect, so BUY 8 fits).
+  const b = qRect(buyBtnRect(i));
+  px(g, b.x - 2, b.y, b.w + 4, b.h, PALETTE.copper);
+  text3(g, 'BUY' + crop.cost, b.x + Math.floor(b.w / 2), b.y + 1, '#FFFFFF', { align: 'center', adv: 3 });
 }
 
-function drawPanel(ctx, state) {
-  ctx.fillStyle = PALETTE.panel;
-  rr(ctx, PANEL.x, PANEL.y, PANEL.w, PANEL.h, 16);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  text(ctx, "GARDENER'S SHED", PANEL.x + 16, PANEL.y + 28, 19, PALETTE.hud);
-  text(ctx, 'Click a seed to pick it up · BUY grows your stock', PANEL.x + 16, PANEL.y + 50, 12.5, PALETTE.inkSoft, 'normal');
-  // Watering-can tool row.
-  const canRow = UI.canRow;
-  ctx.fillStyle = state.tool === 'can' ? '#FBEECB' : '#FFFFFF';
-  rr(ctx, canRow.x, canRow.y, canRow.w, canRow.h, 10);
-  ctx.fill();
-  ctx.strokeStyle = state.tool === 'can' ? PALETTE.copper : '#E5D3AC';
-  ctx.lineWidth = state.tool === 'can' ? 3 : 1.5;
-  ctx.stroke();
-  text(ctx, 'Watering Can  (W)', canRow.x + 14, canRow.y + 26, 16, PALETTE.ink);
-  text(ctx, 'click a bed to water', canRow.x + canRow.w - 14, canRow.y + 26, 12.5, PALETTE.inkSoft, 'normal', 'right');
-  for (let i = 0; i < CROPS.length; i++) drawSeedRow(ctx, state, i);
+function drawPanel(g, state) {
+  const p = qRect(PANEL);
+  box(g, p.x, p.y, p.w, p.h, PALETTE.panel, PALETTE.panelEdge);
+  text5(g, "GARDENER'S SHED", p.x + 4, p.y + 2, PALETTE.hud, { adv: 5 });
+  text3(g, 'PICK A SEED TO PLANT', p.x + 4, p.y + 10, PALETTE.inkSoft);
+  // Watering-can tool row (drawn 1px below its hit rect so the subtitle clears it).
+  const canRow = qRect(UI.canRow);
+  box(g, canRow.x, canRow.y + 1, canRow.w, canRow.h, state.tool === 'can' ? '#FBEECB' : '#FFFFFF', state.tool === 'can' ? PALETTE.copper : '#E5D3AC');
+  text3(g, 'WATERING CAN (W)', canRow.x + 4, canRow.y + 3, PALETTE.ink);
+  px(g, canRow.x + canRow.w - 10, canRow.y + 4, 6, 4, PALETTE.copper);
+  px(g, canRow.x + canRow.w - 12, canRow.y + 5, 2, 2, PALETTE.copperDark);
+  for (let i = 0; i < CROPS.length; i++) drawSeedRow(g, state, i);
   // Harvest.
-  const hy = PANEL.y + 348;
-  text(ctx, 'HARVEST', PANEL.x + 16, hy, 19, PALETTE.hud);
-  text(ctx, `Total picked: ${totalHarvested(state)}  ·  Earned: ${state.earned} coins`, PANEL.x + 16, hy + 22, 13, PALETTE.inkSoft, 'normal');
+  const hy = p.y + 85;
+  text5(g, 'HARVEST', p.x + 4, hy, PALETTE.hud, { adv: 5 });
+  text3(g, 'PICKED ' + totalHarvested(state), p.x + 4, hy + 8, PALETTE.inkSoft);
+  text3(g, 'EARNED ' + state.earned, p.x + 4, hy + 14, PALETTE.inkSoft);
   CROPS.forEach((crop, i) => {
-    const y = hy + 44 + i * 28;
-    ctx.fillStyle = crop.color;
-    ctx.beginPath();
-    ctx.arc(PANEL.x + 26, y - 4, 8, 0, Math.PI * 2);
-    ctx.fill();
-    text(ctx, crop.name, PANEL.x + 42, y, 15, PALETTE.ink);
-    text(ctx, `× ${state.harvested[crop.id] || 0}`, PANEL.x + PANEL.w - 16, y, 15, PALETTE.ink, 'bold', 'right');
+    const y = hy + 21 + i * 7;
+    px(g, p.x + 4, y, 3, 3, crop.color);
+    text3(g, crop.name, p.x + 9, y, PALETTE.ink);
+    text3(g, 'X ' + (state.harvested[crop.id] || 0), p.x + p.w - 4, y, PALETTE.ink, { align: 'right' });
   });
   // Calendar.
-  const cy = PANEL.y + 512;
-  text(ctx, 'SEASON CALENDAR', PANEL.x + 16, cy, 19, PALETTE.hud);
-  text(ctx, 'Rain waters every bed for free', PANEL.x + 16, cy + 22, 13, PALETTE.inkSoft, 'normal');
+  const cy = p.y + 133;
+  text5(g, 'SEASON CALENDAR', p.x + 4, cy, PALETTE.hud, { adv: 5 });
   SEASONS.forEach((season, si) => {
-    const rowY = cy + 40 + si * 44;
-    text(ctx, season.name.slice(0, 3).toUpperCase(), PANEL.x + 16, rowY + 24, 13, season.color, 'bold');
+    const rowY = cy + 9 + si * 10;
+    text3(g, season.name.slice(0, 3).toUpperCase(), p.x + 2, rowY + 2, season.color);
     for (let d = 0; d < DAYS_PER_SEASON; d++) {
       const day = si * DAYS_PER_SEASON + d + 1;
-      const cx = PANEL.x + 62 + d * 46;
+      const cx = p.x + 16 + d * 9;
       const isToday = day === state.day;
       const isPast = day < state.day;
-      ctx.fillStyle = isToday ? '#FBEECB' : '#FFFFFF';
-      rr(ctx, cx, rowY, 40, 40, 8);
-      ctx.fill();
-      ctx.strokeStyle = isToday ? PALETTE.copper : '#E5D3AC';
-      ctx.lineWidth = isToday ? 3 : 1.5;
-      ctx.stroke();
-      ctx.globalAlpha = isPast ? 0.45 : 1;
-      text(ctx, String(day), cx + 20, rowY + 16, 13, PALETTE.ink, 'bold', 'center');
-      drawWeather(ctx, weatherOf(state.weather, day), cx + 20, rowY + 29);
-      ctx.globalAlpha = 1;
+      px(g, cx, rowY, 8, 8, isToday ? '#FBEECB' : '#FFFFFF');
+      px(g, cx, rowY, 8, 1, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx, rowY + 7, 8, 1, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx, rowY, 1, 8, isToday ? PALETTE.copper : '#E5D3AC');
+      px(g, cx + 7, rowY, 1, 8, isToday ? PALETTE.copper : '#E5D3AC');
+      text3(g, String(day), cx + 4, rowY + 1, isPast ? '#A89880' : PALETTE.ink, { align: 'center', adv: 3 });
+      drawWeather3(g, weatherOf(state.weather, day), cx + 3, rowY + 5, isPast);
     }
   });
 }
 
 // ---- top bar, bottom bar, overlays ----
 
-function drawTopBar(ctx, state) {
-  ctx.fillStyle = PALETTE.hud;
-  ctx.fillRect(TOPBAR.x, TOPBAR.y, TOPBAR.w, TOPBAR.h);
-  text(ctx, 'COPPERPOT HOLLOW', 24, 40, 26, '#FFF8E7');
+function drawTopBar(g, state) {
+  px(g, 0, 0, LOW_W, Q(TOPBAR.h), PALETTE.hud);
+  text5(g, 'COPPERPOT HOLLOW', 6, 5, '#FFF8E7', { adv: 5 });
   const season = seasonOf(state.day);
-  text(ctx, `DAY ${state.day} / ${TOTAL_DAYS} — ${season.name.toUpperCase()} · day ${dayInSeason(state.day)} of ${DAYS_PER_SEASON}`, 400, 40, 19, '#DCE9C8');
-  drawWeather(ctx, weatherOf(state.weather, state.day), 780, 32);
-  text(ctx, weatherOf(state.weather, state.day) === 'rain' ? 'Rain' : 'Sunny', 798, 40, 16, '#DCE9C8');
-  text(ctx, `COINS ${state.coins}`, 1030, 40, 20, PALETTE.gold, 'bold', 'right');
+  text5(g, 'DAY ' + state.day + '/' + TOTAL_DAYS + ' ' + season.name.toUpperCase(), 92, 5, '#DCE9C8');
+  drawWeather(g, weatherOf(state.weather, state.day), 192, 4);
+  text5(g, 'COINS ' + state.coins, 258, 5, PALETTE.gold, { align: 'right' });
   // Sound button.
-  ctx.fillStyle = '#FFFFFF';
-  rr(ctx, UI.soundBtn.x, UI.soundBtn.y, UI.soundBtn.w, UI.soundBtn.h, 8);
-  ctx.fill();
-  text(ctx, '♪', UI.soundBtn.x + 23, UI.soundBtn.y + 28, 20, PALETTE.hud, 'bold', 'center');
+  const s = qRect(UI.soundBtn);
+  px(g, s.x, s.y, s.w, s.h, '#FFFFFF');
+  drawSpeaker(g, s.x + 3, s.y + 2, PALETTE.hud);
   // End Day button.
-  ctx.fillStyle = PALETTE.gold;
-  rr(ctx, UI.endDayBtn.x, UI.endDayBtn.y, UI.endDayBtn.w, UI.endDayBtn.h, 10);
-  ctx.fill();
-  text(ctx, 'END DAY ▸', UI.endDayBtn.x + UI.endDayBtn.w / 2, UI.endDayBtn.y + 27, 17, PALETTE.ink, 'bold', 'center');
+  const e = qRect(UI.endDayBtn);
+  px(g, e.x, e.y, e.w, e.h, PALETTE.gold);
+  text3(g, 'END DAY', e.x + 2, e.y + 2, PALETTE.ink);
 }
 
-function drawBottomBar(ctx, state) {
-  const b = BOTTOMBAR;
-  text(ctx, state.message, b.x, b.y + 22, 16, PALETTE.ink, 'bold');
-  // Goal progress.
-  text(ctx, `Goal: ${GOAL_COINS} coins by Day ${TOTAL_DAYS}`, b.x, b.y + 52, 14, PALETTE.inkSoft, 'normal');
+function drawBottomBar(g, state) {
+  const b = qRect(BOTTOMBAR);
+  const lines = wrapText(state.message, 53).slice(0, 2);
+  lines.forEach((line, li) => text3(g, line, b.x, b.y + 1 + li * 6, PALETTE.ink));
+  const goalY = b.y + 1 + lines.length * 6 + 1;
+  text3(g, 'GOAL ' + GOAL_COINS + ' BY DAY ' + TOTAL_DAYS, b.x, goalY, PALETTE.inkSoft);
   const frac = Math.min(1, state.coins / GOAL_COINS);
-  ctx.fillStyle = '#E5D3AC';
-  rr(ctx, b.x, b.y + 62, 420, 14, 7);
-  ctx.fill();
-  ctx.fillStyle = frac >= 1 ? PALETTE.gold : PALETTE.copper;
-  rr(ctx, b.x, b.y + 62, Math.max(14, 420 * frac), 14, 7);
-  ctx.fill();
-  text(ctx, `${state.coins} / ${GOAL_COINS}`, b.x + 434, b.y + 75, 14, PALETTE.ink, 'bold');
-  text(ctx, '1–4 seeds · W can · Click a bed to plant / water · Click a ripe crop to harvest · SPACE end day · M mute', b.x, b.y + 102, 13.5, PALETTE.inkSoft, 'normal');
+  const barX = b.x + 78;
+  const barW = 84;
+  px(g, barX, goalY, barW, 5, '#E5D3AC');
+  px(g, barX, goalY, Math.max(5, Math.round(barW * frac)), 5, frac >= 1 ? PALETTE.gold : PALETTE.copper);
+  text3(g, state.coins + '/' + GOAL_COINS, barX + barW + 4, goalY, PALETTE.ink);
+  text3(g, '1-4 SEEDS - W CAN - CLICK BED - SPACE END DAY', b.x, goalY + 7, PALETTE.inkSoft);
   // Floating harvest text: top-right corner of the bed, clear of the crop
   // and the title.
   if (state.harvestFx) {
     const fx = state.harvestFx;
-    const r = bedRect(fx.bed);
-    const rise = fx.age * 1.2;
-    ctx.globalAlpha = Math.max(0, 1 - fx.age / 60);
-    text(ctx, `+${fx.value}`, r.x + r.w - 14, r.y + 82 - rise, 26, PALETTE.gold, 'bold', 'right');
-    ctx.globalAlpha = 1;
+    const r = qRect(bedRect(fx.bed));
+    const rise = fx.age * 0.3;
+    g.globalAlpha = Math.max(0, 1 - fx.age / 60);
+    text5(g, '+' + fx.value, r.x + r.w - 4, r.y + 20 - rise, PALETTE.gold, { align: 'right', scale: 2, adv: 10 });
+    g.globalAlpha = 1;
   }
 }
 
-function drawTitle(ctx, state) {
-  ctx.fillStyle = 'rgba(247,239,216,0.82)';
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  ctx.fillStyle = PALETTE.panel;
-  rr(ctx, 290, 130, 700, 480, 24);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.copper;
-  ctx.lineWidth = 4;
-  ctx.stroke();
-  text(ctx, 'COPPERPOT HOLLOW', 640, 210, 44, PALETTE.hud, 'bold', 'center');
-  text(ctx, 'A little garden game of planting, watering & harvest', 640, 252, 19, PALETTE.inkSoft, 'normal', 'center');
+function drawTitle(g, state) {
+  px(g, 0, 0, LOW_W, LOW_H, 'rgba(247,239,216,0.82)');
+  const x0 = Q(290);
+  const y0 = Q(130);
+  const w = Q(700);
+  const h = Q(480);
+  box(g, x0, y0, w, h, PALETTE.panel, PALETTE.copper);
+  px(g, x0, y0, w, 2, PALETTE.copper);
+  px(g, x0, y0 + h - 2, w, 2, PALETTE.copper);
+  const cx = x0 + Math.floor(w / 2);
+  text5(g, 'COPPERPOT HOLLOW', cx, y0 + 12, PALETTE.hud, { align: 'center', scale: 2, adv: 10 });
+  text3(g, 'PLANT, WATER AND HARVEST', cx, y0 + 30, PALETTE.inkSoft, { align: 'center' });
   const lines = [
-    'Pick a seed (1–4), click a bed to plant it.',
-    'Water it with the can (W) every day so it grows.',
-    'Harvest ripe crops for coins — double pay in a crop’s',
-    'favourite season. Rain waters everything for free.',
-    'Reach 600 coins by the end of Day 18 to win the feast.',
+    'PICK A SEED 1-4, CLICK A BED',
+    'WATER IT WITH THE CAN (W)',
+    'HARVEST RIPE CROPS FOR COINS',
+    'DOUBLE PAY IN FAVOURITE SEASON',
+    'RAIN WATERS EVERYTHING FREE',
+    'REACH 600 COINS BY DAY 18',
   ];
-  lines.forEach((line, i) => text(ctx, line, 640, 310 + i * 32, 18, PALETTE.ink, 'normal', 'center'));
-  ctx.fillStyle = PALETTE.copper;
-  rr(ctx, UI.startBtn.x, UI.startBtn.y, UI.startBtn.w, UI.startBtn.h, 14);
-  ctx.fill();
-  text(ctx, 'START GARDENING', UI.startBtn.x + 150, UI.startBtn.y + 41, 22, '#FFFFFF', 'bold', 'center');
+  lines.forEach((line, i) => text3(g, line, cx, y0 + 44 + i * 6, PALETTE.ink, { align: 'center' }));
+  // Three little crops on a soil strip as a decoration row.
+  const dy = y0 + 106;
+  px(g, cx - 60, dy + 1, 120, 6, PALETTE.soil);
+  px(g, cx - 60, dy + 3, 120, 1, 'rgba(0,0,0,0.18)');
+  drawCrop(g, CROPS[0], 4, cx - 40, dy, false);
+  drawCrop(g, CROPS[1], 3, cx, dy, false);
+  drawCrop(g, CROPS[2], 4, cx + 40, dy, false);
+  const btn = qRect(UI.startBtn);
+  px(g, btn.x, btn.y, btn.w, btn.h, PALETTE.copper);
+  text3(g, 'START GARDENING', btn.x + Math.floor(btn.w / 2), btn.y + 5, '#FFFFFF', { align: 'center' });
 }
 
-function drawGameOver(ctx, state) {
-  ctx.fillStyle = 'rgba(59,42,26,0.55)';
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  ctx.fillStyle = PALETTE.panel;
-  rr(ctx, 290, 150, 700, 440, 24);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.copper;
-  ctx.lineWidth = 4;
-  ctx.stroke();
-  text(ctx, state.won ? 'HARVEST FESTIVAL!' : 'THE SEASON ENDS', 640, 230, 40, PALETTE.hud, 'bold', 'center');
-  text(ctx, state.won ? 'You reached the feast — the Hollow eats well tonight.' : 'Short of 600 coins. The soil will wait for next year.', 640, 272, 18, PALETTE.inkSoft, 'normal', 'center');
-  text(ctx, `Final coins: ${state.coins}`, 640, 340, 26, PALETTE.ink, 'bold', 'center');
-  text(ctx, `Crops harvested: ${totalHarvested(state)}  ·  Coins earned: ${state.earned}`, 640, 384, 19, PALETTE.ink, 'normal', 'center');
-  ctx.fillStyle = PALETTE.copper;
-  rr(ctx, UI.againBtn.x, UI.againBtn.y, UI.againBtn.w, UI.againBtn.h, 14);
-  ctx.fill();
-  text(ctx, 'PLAY AGAIN (R)', UI.againBtn.x + 150, UI.againBtn.y + 41, 20, '#FFFFFF', 'bold', 'center');
+function drawGameOver(g, state) {
+  px(g, 0, 0, LOW_W, LOW_H, 'rgba(59,42,26,0.55)');
+  const x0 = Q(290);
+  const y0 = Q(150);
+  const w = Q(700);
+  const h = Q(440);
+  box(g, x0, y0, w, h, PALETTE.panel, PALETTE.copper);
+  px(g, x0, y0, w, 2, PALETTE.copper);
+  px(g, x0, y0 + h - 2, w, 2, PALETTE.copper);
+  const cx = x0 + Math.floor(w / 2);
+  text5(g, state.won ? 'HARVEST FESTIVAL!' : 'THE SEASON ENDS', cx, y0 + 12, PALETTE.hud, { align: 'center', scale: 2, adv: 10 });
+  text3(g, state.won ? 'THE HOLLOW EATS WELL TONIGHT.' : 'THE SOIL WILL WAIT FOR NEXT YEAR.', cx, y0 + 30, PALETTE.inkSoft, { align: 'center' });
+  text5(g, 'FINAL COINS: ' + state.coins, cx, y0 + 44, PALETTE.ink, { align: 'center' });
+  text3(g, 'CROPS HARVESTED: ' + totalHarvested(state) + ' - COINS EARNED: ' + state.earned, cx, y0 + 58, PALETTE.ink, { align: 'center' });
+  const dy = y0 + 92;
+  px(g, cx - 60, dy + 1, 120, 6, PALETTE.soil);
+  px(g, cx - 60, dy + 3, 120, 1, 'rgba(0,0,0,0.18)');
+  drawCrop(g, CROPS[0], 4, cx - 40, dy, false);
+  drawCrop(g, CROPS[1], 3, cx, dy, false);
+  drawCrop(g, CROPS[2], 4, cx + 40, dy, false);
+  const btn = qRect(UI.againBtn);
+  px(g, btn.x, btn.y, btn.w, btn.h, PALETTE.copper);
+  text3(g, 'PLAY AGAIN (R)', btn.x + Math.floor(btn.w / 2), btn.y + 5, '#FFFFFF', { align: 'center' });
 }
 
 export function render(ctx, state) {
-  // Backdrop.
-  ctx.fillStyle = seasonOf(state.day).sky;
-  ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-  // Grass.
-  ctx.fillStyle = PALETTE.grass;
-  ctx.fillRect(0, TOPBAR.h, CANVAS_W, CANVAS_H - TOPBAR.h);
-  ctx.fillStyle = PALETTE.grassDark;
-  for (let x = 0; x < CANVAS_W; x += 64) {
-    ctx.beginPath();
-    ctx.moveTo(x, 700);
-    ctx.lineTo(x + 14, 668);
-    ctx.lineTo(x + 28, 700);
-    ctx.fill();
+  const g = pixelContext();
+  // Backdrop: flat sky per season.
+  px(g, 0, 0, LOW_W, LOW_H, seasonOf(state.day).sky);
+  // Grass with a deterministic speckle.
+  speckle(g, 0, Q(TOPBAR.h), LOW_W, LOW_H - Q(TOPBAR.h), PALETTE.grass, PALETTE.grassDark);
+  // Pixel grass tufts along the bottom.
+  for (let x = 0; x < LOW_W; x += 16) {
+    px(g, x + 2, 175, 1, 3, PALETTE.grassDark);
+    px(g, x + 3, 174, 1, 4, PALETTE.grassDark);
+    px(g, x + 4, 173, 1, 5, PALETTE.grassDark);
+    px(g, x + 5, 174, 1, 4, PALETTE.grassDark);
+    px(g, x + 6, 175, 1, 3, PALETTE.grassDark);
   }
-  // Garden path under gardener.
-  ctx.fillStyle = PALETTE.path;
-  rr(ctx, GARDENER_ZONE.x - 8, GARDENER_ZONE.y, GARDENER_ZONE.w + 16, GARDENER_ZONE.h, 16);
-  ctx.fill();
-  for (let i = 0; i < 6; i++) drawBed(ctx, state, i);
-  drawGardener(ctx, state);
-  drawPanel(ctx, state);
-  drawTopBar(ctx, state);
-  drawBottomBar(ctx, state);
-  if (!state.started) drawTitle(ctx, state);
-  else if (state.over) drawGameOver(ctx, state);
+  // Garden path under the gardener.
+  const gz = qRect(GARDENER_ZONE);
+  px(g, gz.x - 2, gz.y, gz.w + 4, gz.h, PALETTE.path);
+  for (let i = 0; i < 6; i++) drawBed(g, state, i);
+  drawGardener(g, state);
+  drawPanel(g, state);
+  drawTopBar(g, state);
+  drawBottomBar(g, state);
+  if (!state.started) drawTitle(g, state);
+  else if (state.over) drawGameOver(g, state);
+  blitPixel(ctx);
 }
